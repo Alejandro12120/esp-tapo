@@ -1,0 +1,123 @@
+# =====================================================================
+#  ESPHome: LD2410 presence sensor -> TP-Link Tapo L530 bulb (local API)
+#  No Home Assistant, no cloud: the ESP talks KLAP v2 directly to the
+#  bulb (plain HTTP, port 80).
+#
+#  Requirements (see README):
+#   1. Bulb set up in the Tapo app (credentials = that account's).
+#   2. "Third-Party Compatibility" ENABLED in the app: Me > Third-Party Services.
+#   3. Static IP / DHCP reservation for the bulb (tapo_l530_host).
+#   4. Copy examples/secrets.example.yaml to secrets.yaml and fill it in.
+# =====================================================================
+substitutions:
+  device_name: "l530-motion"
+  friendly_name: "L530 Motion Sensor"
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG  # lower to INFO/WARN in production
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${device_name} fallback"
+    password: !secret ap_password
+
+captive_portal:
+
+# ---------------------------------------------------------------------
+# External `tapo` component (this repository)
+# ---------------------------------------------------------------------
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [tapo]
+
+# Tapo hub: ONE hub = ONE device (IP + app credentials).
+tapo:
+  id: l530_hub
+  host: !secret tapo_l530_host
+  username: !secret tapo_username
+  password: !secret tapo_password
+  update_interval: 30s  # poll get_device_info to mirror the real device state
+
+# ---------------------------------------------------------------------
+# mmWave LD2410 radar (UART)
+# ---------------------------------------------------------------------
+uart:
+  id: ld2410_uart
+  tx_pin: GPIO5
+  rx_pin: GPIO4
+  baud_rate: 115200
+  parity: NONE
+  stop_bits: 1
+
+ld2410:
+  id: ld2410_radar
+  uart_id: ld2410_uart
+
+# Optional: tune radar timeout/distances/gates as `number` entities
+# (on 2026.7+ they require configuring the full group timeout +
+# max_move_distance_gate + max_still_distance_gate). Defaults are used otherwise.
+
+binary_sensor:
+  - platform: ld2410
+    ld2410_id: ld2410_radar
+    has_target:
+      name: "Presence"
+      on_press:
+        # Fallback: only turn the bulb on if NO API client is connected
+        # (e.g. Home Assistant down or unreachable).
+        - if:
+            condition:
+              lambda: 'return !api::global_api_server->is_connected();'
+            then:
+              - light.turn_on:
+                  id: tapo_light
+                  brightness: 100%
+      on_release:
+        # Symmetric off: only when there is no API client either.
+        - if:
+            condition:
+              lambda: 'return !api::global_api_server->is_connected();'
+            then:
+              - delay: 30s
+              - light.turn_off: tapo_light
+
+# ---------------------------------------------------------------------
+# Light: Tapo L530 bulb (on/off + brightness + RGB + color temperature)
+# ---------------------------------------------------------------------
+light:
+  - platform: tapo
+    id: tapo_light
+    name: "L530 Bulb"
+    tapo_id: l530_hub
+    # Supported modes: RGB (hue/saturation) and COLOR_TEMPERATURE (2500-6500 K).
+    # Brightness/color control from HA or automations is translated to
+    # set_device_info automatically.
+    # internal: true hides the entity from the API client (Home Assistant) but
+    # it still works in ESPHome automations/lambdas. Remove this line to also
+    # expose it to HA.
+    internal: true
+    # restore_mode controls the state written on ESP boot.
+    # RESTORE_DEFAULT_OFF: turns the bulb off when the ESP powers on.
+    # ALWAYS_ON / RESTORE_DEFAULT_ON: tries to keep the bulb on.
+    restore_mode: RESTORE_DEFAULT_OFF

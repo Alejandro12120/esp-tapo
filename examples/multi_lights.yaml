@@ -1,0 +1,122 @@
+# =====================================================================
+#  ESPHome: multiple Tapo devices in one file.
+#  One `tapo:` block per device (one hub = one device). This example
+#  controls two L530 bulbs and turns them both on with a single trigger.
+#  No Home Assistant, no cloud.
+#
+#  Requirements (see README):
+#   1. Each device set up in the Tapo app (same account is fine).
+#   2. "Third-Party Compatibility" ENABLED (Me > Third-Party Services).
+#   3. Static IP / DHCP reservation for each device.
+#   4. Copy examples/secrets.example.yaml to secrets.yaml and fill it in.
+# =====================================================================
+substitutions:
+  device_name: "multi-tapo"
+  friendly_name: "Multi Tapo"
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG  # lower to INFO/WARN in production
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${device_name} fallback"
+    password: !secret ap_password
+
+captive_portal:
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [tapo]
+
+# ---------------------------------------------------------------------
+# One hub per device. MULTI_CONF lets you repeat the `tapo:` block.
+# ---------------------------------------------------------------------
+tapo:
+  - id: bedroom_hub
+    host: !secret tapo_bedroom_host
+    username: !secret tapo_username
+    password: !secret tapo_password
+    update_interval: 30s
+  - id: living_hub
+    host: !secret tapo_living_host
+    username: !secret tapo_username
+    password: !secret tapo_password
+    update_interval: 30s
+
+# mmWave LD2410 radar (UART)
+uart:
+  id: ld2410_uart
+  tx_pin: GPIO5
+  rx_pin: GPIO4
+  baud_rate: 115200
+  parity: NONE
+  stop_bits: 1
+
+ld2410:
+  id: ld2410_radar
+  uart_id: ld2410_uart
+
+binary_sensor:
+  - platform: ld2410
+    ld2410_id: ld2410_radar
+    has_target:
+      name: "Presence"
+      on_press:
+        # Fallback: only when no API client is connected.
+        - if:
+            condition:
+              lambda: 'return !api::global_api_server->is_connected();'
+            then:
+              # Turn several devices on at once.
+              - light.turn_on:
+                  id: bedroom_light
+                  brightness: 100%
+              - light.turn_on:
+                  id: living_light
+                  brightness: 100%
+      on_release:
+        - if:
+            condition:
+              lambda: 'return !api::global_api_server->is_connected();'
+            then:
+              - delay: 30s
+              - light.turn_off: bedroom_light
+              - light.turn_off: living_light
+
+# ---------------------------------------------------------------------
+# One light platform per bulb, each bound to its own hub.
+# ---------------------------------------------------------------------
+light:
+  - platform: tapo
+    id: bedroom_light
+    name: "Bedroom Bulb"
+    tapo_id: bedroom_hub
+    internal: true
+    restore_mode: RESTORE_DEFAULT_OFF
+  - platform: tapo
+    id: living_light
+    name: "Living Bulb"
+    tapo_id: living_hub
+    internal: true
+    restore_mode: RESTORE_DEFAULT_OFF

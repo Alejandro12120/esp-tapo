@@ -1,0 +1,25 @@
+services:
+  esphome:
+    image: esphome/esphome:2026.7.4
+    volumes:
+      - .:/config
+      - pio_cache:/home/esphome/.platformio
+    working_dir: /config
+    environment:
+      - TZ=Europe/Madrid
+    # Uso: docker compose run --rm esphome config examples/l530_ld2410.yaml
+    #      docker compose run --rm esphome compile examples/l530_ld2410.yaml
+    command: help
+
+  test:
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+    volumes:
+      - .:/workspace
+    working_dir: /workspace/tests
+    # Uso: docker compose run --rm test
+    command: make test
+
+volumes:
+  pio_cache:

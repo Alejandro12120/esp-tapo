@@ -1,0 +1,103 @@
+# =====================================================================
+#  ESPHome: LD2410 presence sensor -> Tapo smart plug (local API, KLAP v2)
+#  Generic example for any Tapo plug/switch (P100/P110/P115...).
+#  No Home Assistant, no cloud. Same protocol as the L530 light.
+#
+#  Requirements (see README):
+#   1. Device set up in the Tapo app (credentials = that account's).
+#   2. "Third-Party Compatibility" ENABLED (Me > Third-Party Services).
+#   3. Static IP / DHCP reservation for the plug (tapo_device_host).
+#   4. Copy examples/secrets.example.yaml to secrets.yaml and fill it in.
+# =====================================================================
+substitutions:
+  device_name: "tapo-switch-motion"
+  friendly_name: "Tapo Switch Motion"
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG  # lower to INFO/WARN in production
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${device_name} fallback"
+    password: !secret ap_password
+
+captive_portal:
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [tapo]
+
+# Tapo hub: ONE hub = ONE device (IP + app credentials).
+tapo:
+  id: tapo_hub
+  host: !secret tapo_device_host
+  username: !secret tapo_username
+  password: !secret tapo_password
+  update_interval: 30s  # poll get_device_info to mirror the real device state
+
+uart:
+  id: ld2410_uart
+  tx_pin: GPIO5
+  rx_pin: GPIO4
+  baud_rate: 115200
+  parity: NONE
+  stop_bits: 1
+
+ld2410:
+  id: ld2410_radar
+  uart_id: ld2410_uart
+
+binary_sensor:
+  - platform: ld2410
+    ld2410_id: ld2410_radar
+    has_target:
+      name: "Presence"
+      on_press:
+        # Fallback: only turn the plug on if NO API client is connected
+        # (e.g. Home Assistant down or unreachable).
+        - if:
+            condition:
+              lambda: 'return !api::global_api_server->is_connected();'
+            then:
+              - switch.turn_on: tapo_switch
+      on_release:
+        # Symmetric off: only when there is no API client either.
+        - if:
+            condition:
+              lambda: 'return !api::global_api_server->is_connected();'
+            then:
+              - delay: 30s
+              - switch.turn_off: tapo_switch
+
+# ---------------------------------------------------------------------
+# Tapo plug/switch (on/off)
+# ---------------------------------------------------------------------
+switch:
+  - platform: tapo
+    id: tapo_switch
+    name: "Tapo Plug"
+    tapo_id: tapo_hub
+    # internal: true hides the entity from HA but it still works in ESPHome
+    # automations. Remove the line to expose it.
+    internal: true

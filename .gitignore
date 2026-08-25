@@ -1,0 +1,26 @@
+# ESP-IDF / platformio
+.esphome/
+build/
+.pio/
+platformio.ini
+
+# Secrets nunca se commitean
+secrets.yaml
+
+# Tests
+tests/mock.pid
+tests/test_tapo
+tests/*.o
+tests/*.elf
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS/editor
+.DS_Store
+*.swp
+
+.agent/
