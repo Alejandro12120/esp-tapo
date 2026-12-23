@@ -1,7 +1,13 @@
 #include "tapo_client.h"
 
+#include "tapo_crypto.h"
+
+#ifdef TAPO_USE_PSA
+#include <psa/crypto.h>
+#else
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
+#endif
 
 namespace esphome {
 namespace tapo {
@@ -33,6 +39,13 @@ static std::string extract_session_cookie(const std::string &set_cookie) {
 }
 
 std::vector<uint8_t> TapoClient::random_bytes(size_t size) {
+#ifdef TAPO_USE_PSA
+  std::vector<uint8_t> data(size);
+  if (psa_crypto_init() != PSA_SUCCESS || psa_generate_random(data.data(), size) != PSA_SUCCESS) {
+    return std::vector<uint8_t>(size, 0x42);  // fallback, non-cryptographic
+  }
+  return data;
+#else
   static mbedtls_entropy_context entropy;
   static mbedtls_ctr_drbg_context ctr_drbg;
   static bool initialized = false;
@@ -47,6 +60,7 @@ std::vector<uint8_t> TapoClient::random_bytes(size_t size) {
   std::vector<uint8_t> data(size);
   mbedtls_ctr_drbg_random(&ctr_drbg, data.data(), size);
   return data;
+#endif
 }
 
 bool TapoClient::handshake(const std::string &username, const std::string &password) {
@@ -128,6 +142,11 @@ std::string TapoClient::send_message(const std::string &message) {
   }
 
   auto encrypted = this->cipher_->encrypt(message);
+  if (encrypted.body.empty()) {
+    this->error_message_ = "failed to encrypt the request";
+    this->reset();
+    return "";
+  }
   std::string body(encrypted.body.begin(), encrypted.body.end());
   std::string path = "/app/request?seq=" + std::to_string(encrypted.seq);
 

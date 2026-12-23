@@ -3,11 +3,73 @@
 #include <iomanip>
 #include <sstream>
 
+#include "tapo_crypto.h"
+
+#ifdef TAPO_USE_PSA
+#include <psa/crypto.h>
+#else
 #include <mbedtls/aes.h>
 #include <mbedtls/md.h>
+#endif
 
 namespace esphome {
 namespace tapo {
+
+// AES-128-CBC without padding. `in` must be a multiple of 16 bytes and `iv`
+// exactly 16 bytes. Returns false on error.
+#ifdef TAPO_USE_PSA
+static bool aes_cbc(bool encrypt, const std::vector<uint8_t> &key, const std::vector<uint8_t> &iv,
+                    const std::vector<uint8_t> &in, std::vector<uint8_t> &out) {
+  if (psa_crypto_init() != PSA_SUCCESS) {
+    return false;
+  }
+
+  psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+  psa_set_key_bits(&attributes, key.size() * 8);
+  psa_set_key_usage_flags(&attributes, encrypt ? PSA_KEY_USAGE_ENCRYPT : PSA_KEY_USAGE_DECRYPT);
+  psa_set_key_algorithm(&attributes, PSA_ALG_CBC_NO_PADDING);
+
+  psa_key_id_t key_id = 0;
+  if (psa_import_key(&attributes, key.data(), key.size(), &key_id) != PSA_SUCCESS) {
+    return false;
+  }
+
+  out.resize(in.size());
+  size_t written = 0;
+  size_t finished = 0;
+  psa_cipher_operation_t op = PSA_CIPHER_OPERATION_INIT;
+  psa_status_t status = encrypt ? psa_cipher_encrypt_setup(&op, key_id, PSA_ALG_CBC_NO_PADDING)
+                                : psa_cipher_decrypt_setup(&op, key_id, PSA_ALG_CBC_NO_PADDING);
+  if (status == PSA_SUCCESS) {
+    status = psa_cipher_set_iv(&op, iv.data(), iv.size());
+  }
+  if (status == PSA_SUCCESS) {
+    status = psa_cipher_update(&op, in.data(), in.size(), out.data(), out.size(), &written);
+  }
+  if (status == PSA_SUCCESS) {
+    status = psa_cipher_finish(&op, out.data() + written, out.size() - written, &finished);
+  }
+  psa_cipher_abort(&op);
+  psa_destroy_key(key_id);
+  return status == PSA_SUCCESS && written + finished == in.size();
+}
+#else
+static bool aes_cbc(bool encrypt, const std::vector<uint8_t> &key, std::vector<uint8_t> iv,
+                    const std::vector<uint8_t> &in, std::vector<uint8_t> &out) {
+  out.resize(in.size());
+  mbedtls_aes_context ctx;
+  mbedtls_aes_init(&ctx);
+  int rc = encrypt ? mbedtls_aes_setkey_enc(&ctx, key.data(), key.size() * 8)
+                   : mbedtls_aes_setkey_dec(&ctx, key.data(), key.size() * 8);
+  if (rc == 0) {
+    rc = mbedtls_aes_crypt_cbc(&ctx, encrypt ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT, in.size(), iv.data(),
+                               in.data(), out.data());
+  }
+  mbedtls_aes_free(&ctx);
+  return rc == 0;
+}
+#endif
 
 TapoCipher::TapoCipher(const std::vector<uint8_t> &local_seed, const std::vector<uint8_t> &remote_seed,
                        const std::vector<uint8_t> &auth_hash) {
@@ -23,15 +85,10 @@ TapoCipher::EncryptedMessage TapoCipher::encrypt(const std::string &data) {
   this->seq_ += 1;
   auto iv_seq_data = this->iv_seq(this->seq_);
 
-  mbedtls_aes_context aes_ctx;
-  mbedtls_aes_init(&aes_ctx);
-  mbedtls_aes_setkey_enc(&aes_ctx, this->key_.data(), this->key_.size() * 8);
-
-  auto padded_data = this->pad(data);
-  std::vector<uint8_t> encrypted_data(padded_data.size());
-  mbedtls_aes_crypt_cbc(&aes_ctx, MBEDTLS_AES_ENCRYPT, padded_data.size(), iv_seq_data.data(), padded_data.data(),
-                        encrypted_data.data());
-  mbedtls_aes_free(&aes_ctx);
+  std::vector<uint8_t> encrypted_data;
+  if (!aes_cbc(true, this->key_, iv_seq_data, this->pad(data), encrypted_data)) {
+    return {{}, this->seq_};
+  }
 
   auto seq_bytes = TapoCipher::to_bytes(this->seq_);
   auto combined = TapoCipher::concat(TapoCipher::concat(this->sig_, seq_bytes), encrypted_data);
@@ -55,22 +112,29 @@ bool TapoCipher::decrypt(uint32_t seq, const std::vector<uint8_t> &cipher_data, 
 
   auto iv_seq_data = this->iv_seq(seq);
 
-  mbedtls_aes_context aes_ctx;
-  mbedtls_aes_init(&aes_ctx);
-  mbedtls_aes_setkey_dec(&aes_ctx, this->key_.data(), this->key_.size() * 8);
-
-  std::vector<uint8_t> decrypted_data(encrypted_data.size());
-  int rc = mbedtls_aes_crypt_cbc(&aes_ctx, MBEDTLS_AES_DECRYPT, encrypted_data.size(), iv_seq_data.data(),
-                                 encrypted_data.data(), decrypted_data.data());
-  mbedtls_aes_free(&aes_ctx);
-
-  if (rc != 0) {
+  std::vector<uint8_t> decrypted_data;
+  if (!aes_cbc(false, this->key_, iv_seq_data, encrypted_data, decrypted_data)) {
     return false;
   }
 
   return this->unpad(decrypted_data, out);
 }
 
+#ifdef TAPO_USE_PSA
+static std::vector<uint8_t> digest(psa_algorithm_t alg, const std::vector<uint8_t> &data) {
+  // Left zero-filled on error so callers can still slice it safely.
+  std::vector<uint8_t> hash(PSA_HASH_LENGTH(alg));
+  size_t len = 0;
+  if (psa_crypto_init() == PSA_SUCCESS) {
+    psa_hash_compute(alg, data.data(), data.size(), hash.data(), hash.size(), &len);
+  }
+  return hash;
+}
+
+std::vector<uint8_t> TapoCipher::sha1(const std::vector<uint8_t> &data) { return digest(PSA_ALG_SHA_1, data); }
+
+std::vector<uint8_t> TapoCipher::sha256(const std::vector<uint8_t> &data) { return digest(PSA_ALG_SHA_256, data); }
+#else
 static std::vector<uint8_t> digest(mbedtls_md_type_t type, const std::vector<uint8_t> &data) {
   const mbedtls_md_info_t *info = mbedtls_md_info_from_type(type);
   if (info == nullptr) {
@@ -88,6 +152,7 @@ std::vector<uint8_t> TapoCipher::sha1(const std::vector<uint8_t> &data) {
 std::vector<uint8_t> TapoCipher::sha256(const std::vector<uint8_t> &data) {
   return digest(MBEDTLS_MD_SHA256, data);
 }
+#endif
 
 std::vector<uint8_t> TapoCipher::concat(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b) {
   std::vector<uint8_t> combined(a);
